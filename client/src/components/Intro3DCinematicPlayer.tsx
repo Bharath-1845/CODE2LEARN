@@ -881,19 +881,6 @@ export const Intro3DCinematicPlayer: React.FC = () => {
               />
             </div>
 
-            <button
-              type="button"
-              onClick={() => setBgmEnabled((b) => !b)}
-              className={`inline-flex items-center gap-1 px-2.5 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
-                bgmEnabled
-                  ? 'bg-purple-500/20 text-purple-300 border border-purple-500/40'
-                  : 'bg-slate-800 text-slate-400'
-              }`}
-            >
-              <Music className="w-3.5 h-3.5" />
-              Music
-            </button>
-
             <div className="flex items-center gap-1 bg-slate-800 px-2 py-1 rounded-xl">
               {SPEEDS.map((sp) => (
                 <button

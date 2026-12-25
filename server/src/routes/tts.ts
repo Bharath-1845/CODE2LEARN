@@ -29,7 +29,73 @@ function isSupportedLang(val: unknown): val is SupportedLang {
 
 function getCacheKey(lang: SupportedLang, text: string): string {
   const voice = NEURAL_VOICES[lang].voice;
-  return crypto.createHash('sha256').update(`${lang}|${voice}|${text}`).digest('hex');
+  return crypto.createHash('sha256').update(`${TTS_CACHE_VERSION}|${lang}|${voice}|${text}`).digest('hex');
+}
+
+const TTS_CACHE_VERSION = 'v2-mixed-script';
+
+type Segment = { lang: SupportedLang; text: string };
+
+const ENGLISH_PRONUNCIATIONS: Array<[RegExp, string]> = [
+  [/Code\s*2\s*Learn/gi, 'Code to Learn'],
+  [/Learn\s*2\s*Code/gi, 'Learn to Code'],
+];
+
+function prepareEnglishRun(text: string): string {
+  let out = text;
+  for (const [re, rep] of ENGLISH_PRONUNCIATIONS) out = out.replace(re, rep);
+  return out.replace(/_/g, ' ');
+}
+
+const isLatinLetter = (ch: string) => /[A-Za-z]/.test(ch);
+const isIndicLetter = (ch: string) => /[\u0900-\u0D7F]/.test(ch);
+
+export function segmentByScript(text: string, nativeLang: SupportedLang): Segment[] {
+  if (nativeLang === 'en') return [{ lang: 'en', text: prepareEnglishRun(text) }];
+
+  const runs: Segment[] = [];
+  let current: Segment | null = null;
+  let pendingNeutral = '';
+
+  for (const ch of text) {
+    const kind: SupportedLang | null = isLatinLetter(ch) ? 'en' : isIndicLetter(ch) ? nativeLang : null;
+    if (kind === null) {
+      if (current) current.text += ch;
+      else pendingNeutral += ch;
+      continue;
+    }
+    if (!current || current.lang !== kind) {
+      if (current) runs.push(current);
+      current = { lang: kind, text: pendingNeutral };
+      pendingNeutral = '';
+    }
+    current.text += ch;
+  }
+  if (current) runs.push(current);
+  else if (pendingNeutral.trim()) runs.push({ lang: nativeLang, text: pendingNeutral });
+
+  return runs
+    .map((r) => (r.lang === 'en' ? { ...r, text: prepareEnglishRun(r.text) } : r))
+    .filter((r) => r.text.trim().length > 0);
+}
+
+async function synthesizeSegment(lang: SupportedLang, text: string): Promise<Buffer> {
+  const { voice } = NEURAL_VOICES[lang];
+  const key = crypto.createHash('sha256').update(`${TTS_CACHE_VERSION}|seg|${voice}|${text}`).digest('hex');
+  const filePath = path.join(CACHE_DIR, `${key}.mp3`);
+  if (fs.existsSync(filePath) && fs.statSync(filePath).size > 0) return fs.readFileSync(filePath);
+
+  const tts = new MsEdgeTTS();
+  await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+  const { audioStream } = tts.toStream(text, { rate: '-4%', pitch: '+0Hz' });
+  const chunks: Buffer[] = [];
+  for await (const chunk of audioStream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const buf = Buffer.concat(chunks);
+  if (buf.length < 128) throw new Error(`Empty audio returned for ${lang} (${voice})`);
+  fs.writeFileSync(filePath, buf);
+  return buf;
 }
 
 async function synthesizeNeuralMp3(lang: SupportedLang, text: string): Promise<{ buffer: Buffer; cached: boolean }> {
@@ -51,17 +117,14 @@ async function synthesizeNeuralMp3(lang: SupportedLang, text: string): Promise<{
   let promise = inFlight.get(key);
   if (!promise) {
     promise = (async () => {
-      const { voice } = NEURAL_VOICES[lang];
-      const tts = new MsEdgeTTS();
-      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-      const { audioStream } = tts.toStream(cleanText, { rate: '-4%', pitch: '+0Hz' });
-      const chunks: Buffer[] = [];
-      for await (const chunk of audioStream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      const segments = segmentByScript(cleanText, lang);
+      const parts: Buffer[] = [];
+      for (const seg of segments) {
+        parts.push(await synthesizeSegment(seg.lang, seg.text));
       }
-      const buf = Buffer.concat(chunks);
+      const buf = Buffer.concat(parts);
       if (buf.length < 128) {
-        throw new Error(`Empty audio returned for ${lang} (${voice})`);
+        throw new Error(`Empty audio returned for ${lang}`);
       }
       fs.writeFileSync(filePath, buf);
       return buf;
@@ -126,10 +189,10 @@ router.get('/check', async (req: Request, res: Response) => {
     (langParam === 'kn'
       ? 'ಕೋಡ್ ಟು ಲರ್ನ್ ಪರೀಕ್ಷಾ ಧ್ವನಿ.'
       : langParam === 'te'
-      ? 'కోడ్ టు లెర్న్ పరీక్షా వాయిస్.'
-      : langParam === 'hi'
-      ? 'कोड टू लर्न परीक्षण आवाज़।'
-      : 'Code2Learn neural voice test.');
+        ? 'కోడ్ టు లెర్న్ పరీక్షా వాయిస్.'
+        : langParam === 'hi'
+          ? 'कोड टू लर्न परीक्षण आवाज़।'
+          : 'Code2Learn neural voice test.');
 
   try {
     const { buffer, cached } = await synthesizeNeuralMp3(langParam, sampleText);
